@@ -42,9 +42,10 @@ type CommandID uint32
 
 const (
 	// Page IDs
-	InvalidPageID PageID = 0
+	InvalidPageID PageID = 0xFFFFFFFF // No page / null reference
+	MetaPageID    PageID = 0          // Reserved for database metadata page
 	FirstPageID   PageID = 1
-	MaxPageID     PageID = 0xFFFFFFFF
+	MaxPageID     PageID = 0xFFFFFFFF // 4,294,967,294 = Highest valid page
 
 	// Transaction IDs
 	InvalidTransactionID TransactionID = 0

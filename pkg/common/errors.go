@@ -93,6 +93,31 @@ var (
 		Message:  "corrupted heap page",
 	}
 
+	// Allocator errors
+	ErrAllocatorNoFreePages = &DBError{
+		Category: ErrCategoryDisk,
+		Code:     "ALLOC001",
+		Message:  "no free pages available",
+	}
+
+	ErrAllocatorInvalidPageID = &DBError{
+		Category: ErrCategoryDisk,
+		Code:     "ALLOC002",
+		Message:  "invalid page ID for allocator operation",
+	}
+
+	ErrAllocatorPageAlreadyAllocated = &DBError{
+		Category: ErrCategoryDisk,
+		Code:     "ALLOC003",
+		Message:  "page already allocated",
+	}
+
+	ErrAllocatorPageAlreadyFree = &DBError{
+		Category: ErrCategoryDisk,
+		Code:     "ALLOC004",
+		Message:  "page already free",
+	}
+
 	// File operations
 	ErrDiskFileNotFound = &DBError{
 		Category: ErrCategoryDisk,

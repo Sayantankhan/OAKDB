@@ -1,5 +1,9 @@
 package config
 
+import (
+	"oakdb/pkg/common"
+)
+
 const (
 	// ========================================
 	// Page Configuration
@@ -63,6 +67,27 @@ const (
 	// MaxTuplesPerPage is a theoretical maximum (if all tuples were minimum size).
 	// Actual limit is much lower due to line pointer overhead and tuple data.
 	MaxTuplesPerPage = (PageDataSize - PageSpecialSize) / (LinePointerSize + MinTupleSize)
+
+	// ========================================
+	// Page Allocator Configuration
+	// ========================================
+
+	// InitialPageAllocatorSize is the initial number of pages the allocator can track.
+	// Each page requires 1 bit in the bitmap.
+	// 1024 pages = 128 bytes of bitmap = supports 8MB database initially (with 8KB pages)
+	InitialPageAllocatorSize = 1024
+
+	// PageAllocatorGrowthFactor is how much the allocator grows when it runs out of space.
+	// When bitmap is full, new size = current size * GrowthFactor
+	PageAllocatorGrowthFactor = 2
+
+	// MetaPageID is the reserved page ID for the metadata page.
+	// Page 0 is always reserved for database metadata.
+	MetaPageID = common.MetaPageID
+
+	// FirstDataPageID is the first page ID available for actual data.
+	// Data pages start from page 1 onwards (page 0 is meta page).
+	FirstDataPageID = common.FirstPageID
 
 	// ========================================
 	// B+ Tree Configuration
