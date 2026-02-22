@@ -7,6 +7,9 @@
 oakdb
 
 # Test binary, built with `go test -c`
+profile
+*.test
+*.prof
 *.test
 
 # Output of the go coverage tool

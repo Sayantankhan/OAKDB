@@ -73,14 +73,30 @@ clean:
 # CPU profiling
 prof-cpu:
 	@echo "📈 Running CPU profiling..."
-	$(GO) test -cpuprofile=cpu.prof -bench=. ./benchmarks/...
-	$(GO) tool pprof cpu.prof
+	@mkdir -p profile/cpu
+	@for pkg in $$(go list ./...); do \
+		echo "Profiling $$pkg..."; \
+		pkgname=$$(basename $$pkg); \
+		go test -cpuprofile=profile/cpu/$$pkgname.prof -benchtime=10000x -bench=. $$pkg || true; \
+		[ -f $$pkgname.test ] && mv $$pkgname.test profile/cpu/ || true; \
+	done
+	@echo "CPU profiles generated: profile/cpu/*.prof"
+	@echo "Test binaries: profile/cpu/*.test"
+	@echo "Use 'go tool pprof profile/cpu/<package>.prof' to analyze"
 
 # Memory profiling
 prof-mem:
 	@echo "📈 Running memory profiling..."
-	$(GO) test -memprofile=mem.prof -bench=. ./benchmarks/...
-	$(GO) tool pprof mem.prof
+	@mkdir -p profile/mem
+	@for pkg in $$(go list ./...); do \
+		echo "Profiling $$pkg..."; \
+		pkgname=$$(basename $$pkg); \
+		go test -memprofile=profile/mem/$$pkgname.prof -benchtime=10000x -bench=. $$pkg || true; \
+		[ -f $$pkgname.test ] && mv $$pkgname.test profile/mem/ || true; \
+	done
+	@echo "Memory profiles generated: profile/mem/*.prof"
+	@echo "Test binaries: profile/mem/*.test"
+	@echo "Use 'go tool pprof profile/mem/<package>.prof' to analyze"
 
 # Help
 help:
