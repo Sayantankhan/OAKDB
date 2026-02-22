@@ -3,7 +3,7 @@ package page
 import "oakdb/pkg/common"
 
 type Page interface {
-	GetPageId() common.PageID
+	GetPageID() common.PageID
 	GetPageType() common.PageType
 
 	// WAL

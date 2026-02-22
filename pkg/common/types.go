@@ -36,6 +36,9 @@ type FrameID uint32
 // Allows up to 4 billion operations per transaction.
 type CommandID uint32
 
+// FileID is a unique identifier for a data file.
+type FileID uint32
+
 // ========================================
 // Invalid/Special Values
 // ========================================
@@ -166,3 +169,13 @@ func NewTupleID(pageID PageID, slotID SlotID) TupleID {
 		SlotID: slotID,
 	}
 }
+
+// ========================================
+// File ID
+// ========================================
+const (
+	// File IDs
+	InvalidFileID FileID = 0
+	MetaFileID    FileID = 1
+	FirstFileID   FileID = 2
+)

@@ -89,6 +89,39 @@ const (
 	// Data pages start from page 1 onwards (page 0 is meta page).
 	FirstDataPageID = common.FirstPageID
 
+	// MaxInternalKeys is the maximum number of keys in an internal node
+	// Calculation: (PageSize - headers) / (keySize + pointerSize) / 2
+	// (8192 - 64) / (4 + 4) / 2 ≈ 512
+	MaxInternalKeys = 512 // Internal nodes can hold 512 keys
+	// MaxLeafKeys is the maximum number of keys in a leaf node
+	// Calculation: (PageSize - headers) / (keySize + ExtentInfoSize) / 2
+	// (8192 - 64) / (4 + 20) / 2 ≈ 169
+	MaxLeafKeys = 169 // Leaf nodes can hold 169 keys
+	// MinKeys is the minimum number of keys before we should consider rebalancing
+	// Not enforced in this implementation (no merge), but useful for future
+	MinKeys = 64 // Minimum keys (for future merge support)
+	// Node header size in bytes
+	nodeHeaderSize = 16
+
+	// ========================================
+	// Disk Manager Configuration
+	// ========================================
+
+	// MagicNumber identifies an OakDB database file (0x4F414B44 = "OAKD")
+	MagicNumber = 0x4F414B44
+
+	// DatabaseVersion is the current database format version
+	DatabaseVersion = 1
+
+	// FileExtension for data files
+	FileExtension = ".dat"
+
+	// DirectIOAlignment is the alignment requirement for Direct I/O (4KB)
+	DirectIOAlignment = 4096
+
+	// DefaultDataDirectory is the default directory for database files
+	DefaultDataDirectory = "data"
+
 	// ========================================
 	// B+ Tree Configuration
 	// ========================================

@@ -149,6 +149,12 @@ var (
 		Message:  "failed to close file",
 	}
 
+	ErrDiskNotOpen = &DBError{
+		Category: ErrCategoryDisk,
+		Code:     "DISK006",
+		Message:  "disk manager is not open",
+	}
+
 	// I/O operations
 	ErrDiskReadFailed = &DBError{
 		Category: ErrCategoryDisk,

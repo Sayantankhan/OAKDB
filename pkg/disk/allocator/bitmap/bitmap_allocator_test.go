@@ -1,4 +1,4 @@
-package allocator
+package bitmap
 
 import (
 	"oakdb/pkg/common"

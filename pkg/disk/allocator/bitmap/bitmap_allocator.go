@@ -1,6 +1,8 @@
-package allocator
+package bitmap
 
 import (
+	"encoding/binary"
+	"fmt"
 	"math/bits"
 	"oakdb/internal/config"
 	"oakdb/pkg/common"
@@ -427,4 +429,117 @@ func (ba *BitmapAllocator) Reset() {
 
 	// Re-reserve system pages - Meta Page 0
 	ba.allocateSystemPageUnsafe(common.MetaPageID)
+}
+
+func (ba *BitmapAllocator) Serialize() []byte {
+	ba.mu.RLock()
+	defer ba.mu.RUnlock()
+
+	// Calculate size needed
+	// 4 bytes: numPages
+	// 4 bytes: numAllocated
+	// 4 bytes: nextFreeHint
+	// 4 bytes: bitmap length
+	// N bytes: bitmap data
+	// 4 bytes: summary length
+	// M bytes: summary data
+
+	bitmapBytes := len(ba.bitmap) * 8 // uint64 = 8 bytes
+	summaryBytes := len(ba.summary) * 8
+
+	totalSize := 4 + 4 + 4 + 4 + bitmapBytes + 4 + summaryBytes
+	data := make([]byte, totalSize)
+
+	offset := 0
+
+	// Write numPages
+	binary.LittleEndian.PutUint32(data[offset:], ba.numPages)
+	offset += 4
+
+	// Write numAllocated
+	binary.LittleEndian.PutUint32(data[offset:], ba.numAllocated)
+	offset += 4
+
+	// Write nextFreeHint
+	binary.LittleEndian.PutUint32(data[offset:], ba.nextFreeHint)
+	offset += 4
+
+	// Write bitmap length
+	binary.LittleEndian.PutUint32(data[offset:], uint32(len(ba.bitmap)))
+	offset += 4
+
+	// Write bitmap data
+	for _, word := range ba.bitmap {
+		binary.LittleEndian.PutUint64(data[offset:], word)
+		offset += 8
+	}
+
+	// Write summary length
+	binary.LittleEndian.PutUint32(data[offset:], uint32(len(ba.summary)))
+	offset += 4
+
+	// Write summary data
+	for _, word := range ba.summary {
+		binary.LittleEndian.PutUint64(data[offset:], word)
+		offset += 8
+	}
+
+	return data
+}
+
+// Restore imports the allocator state from serialized data.
+func (ba *BitmapAllocator) Restore(data []byte) error {
+	ba.mu.Lock()
+	defer ba.mu.Unlock()
+
+	if len(data) < 16 {
+		return fmt.Errorf("invalid serialized data: too short")
+	}
+
+	offset := 0
+
+	// Read numPages
+	ba.numPages = binary.LittleEndian.Uint32(data[offset:])
+	offset += 4
+
+	// Read numAllocated
+	ba.numAllocated = binary.LittleEndian.Uint32(data[offset:])
+	offset += 4
+
+	// Read nextFreeHint
+	ba.nextFreeHint = binary.LittleEndian.Uint32(data[offset:])
+	offset += 4
+
+	// Read bitmap length
+	bitmapLen := binary.LittleEndian.Uint32(data[offset:])
+	offset += 4
+
+	// Read bitmap data
+	ba.bitmap = make([]uint64, bitmapLen)
+	for i := uint32(0); i < bitmapLen; i++ {
+		if offset+8 > len(data) {
+			return fmt.Errorf("invalid serialized data: bitmap truncated")
+		}
+		ba.bitmap[i] = binary.LittleEndian.Uint64(data[offset:])
+		offset += 8
+	}
+
+	// Read summary length
+	if offset+4 > len(data) {
+		return fmt.Errorf("invalid serialized data: missing summary length")
+	}
+	summaryLen := binary.LittleEndian.Uint32(data[offset:])
+	offset += 4
+
+	// Read summary data
+	ba.summary = make([]uint64, summaryLen)
+	for i := uint32(0); i < summaryLen; i++ {
+		if offset+8 > len(data) {
+			return fmt.Errorf("invalid serialized data: summary truncated")
+		}
+		ba.summary[i] = binary.LittleEndian.Uint64(data[offset:])
+		offset += 8
+	}
+
+	return nil
 }
