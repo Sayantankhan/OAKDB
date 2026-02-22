@@ -3,8 +3,9 @@ package btree
 import (
 	"fmt"
 	"math/bits"
-	"oakdb/pkg/common"
 	"sync"
+
+	"oakdb/pkg/common"
 )
 
 const (
@@ -15,31 +16,19 @@ const (
 	FirstExtentID = uint32(1)
 
 	// FirstExtentStartPage is the first page of the first extent
-	//  Page 0:     Meta page (database metadata)
-	// - Page 1-10:  System catalog pages
-	// - Page 11-50: B-Tree index pages for system tables
-	// - Page 51+:   Other metadata
+	// Page 0:     Meta page (database metadata)
+	// Page 1-10:  System catalog pages
+	// Page 11-50: B-Tree index pages for system tables
+	// Page 51+:   Other metadata
 	FirstExtentStartPage = common.PageID(1024)
 
 	// NodeSize is the size of each B-Tree node in bytes
 	NodeSize = 8192
 )
 
-// nodeReaderAdapter wraps a NodeReader.
-// This ensures only properly wrapped readers are used internally.
-type nodeReaderAdapter struct {
-	readFn func(nodeID TreeNodeID) ([]byte, error)
-}
-
-// nodeWriterAdapter wraps a NodeWriter.
-// This ensures only properly wrapped writers are used internally.
-type nodeWriterAdapter struct {
-	writeFn func(nodeID TreeNodeID, data []byte) error
-}
-
 // BTreeExtentAllocator implements PageAllocator using a B-Tree to track extents.
 // Each extent manages 64 pages using a bitmap.
-// The B-Tree is stored in its own file, independent of the DiskManager.
+// This allocator does NOT handle file I/O - the caller provides callbacks for persistence.
 type BTreeExtentAllocator struct {
 	mu sync.RWMutex
 
@@ -54,6 +43,18 @@ type BTreeExtentAllocator struct {
 	nodeCache map[TreeNodeID]*BTreeNode
 }
 
+// nodeReaderAdapter wraps a NodeReader with caching logic.
+// This ensures only properly wrapped readers are used internally.
+type nodeReaderAdapter struct {
+	fetchNodeFn func(TreeNodeID) (*BTreeNode, error)
+}
+
+// nodeWriterAdapter wraps a NodeWriter with caching logic.
+// This ensures only properly wrapped writers are used internally.
+type nodeWriterAdapter struct {
+	writeNodeFn func(*BTreeNode) error
+}
+
 // NewBTreeExtentAllocator creates a new B-Tree extent allocator.
 func NewBTreeExtentAllocator() (*BTreeExtentAllocator, error) {
 	allocator := &BTreeExtentAllocator{
@@ -62,6 +63,7 @@ func NewBTreeExtentAllocator() (*BTreeExtentAllocator, error) {
 		nodeCache:    make(map[TreeNodeID]*BTreeNode),
 	}
 
+	// Create initial root node (leaf) and cache it
 	rootNode := NewInternalNode(1, true)
 	allocator.nodeCache[1] = rootNode
 
@@ -69,7 +71,7 @@ func NewBTreeExtentAllocator() (*BTreeExtentAllocator, error) {
 	return allocator, nil
 }
 
-// OpenBTreeExtentAllocator opens an existing B-Tree extent allocator.
+// OpenBTreeExtentAllocator opens an existing B-Tree extent allocator from saved metadata.
 // The actual B-Tree data is loaded lazily via the reader callback during operations.
 func OpenBTreeExtentAllocator(rootNodeID TreeNodeID, nextExtentID uint32, nextNodeID TreeNodeID) (*BTreeExtentAllocator, error) {
 	bta := &BTreeExtentAllocator{
@@ -85,7 +87,10 @@ func OpenBTreeExtentAllocator(rootNodeID TreeNodeID, nextExtentID uint32, nextNo
 }
 
 // AllocatePage allocates a new page from an extent.
-func (allocator *BTreeExtentAllocator) AllocatePage(reader NodeReader, writer NodeWriter, idAllocator NodeIDAllocator) (common.PageID, error) {
+// Requires callbacks for reading/writing nodes and allocating node IDs.
+func (allocator *BTreeExtentAllocator) AllocatePage(
+	reader NodeReader, writer NodeWriter,
+) (common.PageID, error) {
 	allocator.mu.Lock()
 	defer allocator.mu.Unlock()
 
@@ -94,24 +99,22 @@ func (allocator *BTreeExtentAllocator) AllocatePage(reader NodeReader, writer No
 	writerAdapter := allocator.makeWriterAdapter(writer)
 
 	// Find extent with free pages
-	extent, err := allocator.btree.FindFirstFreeExtent(readerAdapter.readFn)
+	extent, err := allocator.btree.FindFirstFreeExtent(readerAdapter.fetchNodeFn)
 	if err != nil {
 		// No free extents - create new one
-		return allocator.allocateNewExtent(readerAdapter, writerAdapter, idAllocator)
+		return allocator.allocateNewExtent(readerAdapter, writerAdapter)
 	}
 
-	/// Verify extent is actually free (data consistency check)
+	// Verify extent is actually free (data consistency check)
 	if extent.Bitmap == 0xFFFFFFFFFFFFFFFF {
-		// CRITICAL: This should NEVER happen
-		// Extent reports FreeCount > 0 but bitmap is full = data corruption
 		return common.InvalidPageID, fmt.Errorf(
 			"data corruption detected: extent %d reports FreeCount=%d but bitmap is full",
 			extent.ExtentID, extent.FreeCount)
 	}
 
 	// Find first free bit using CLZ
-	invertedBitMap := ^extent.Bitmap
-	bitIndex := bits.TrailingZeros64(invertedBitMap)
+	invertedBitmap := ^extent.Bitmap
+	bitIndex := bits.TrailingZeros64(invertedBitmap)
 
 	if bitIndex >= PagesPerExtent {
 		return common.InvalidPageID, fmt.Errorf(
@@ -123,7 +126,7 @@ func (allocator *BTreeExtentAllocator) AllocatePage(reader NodeReader, writer No
 	extent.FreeCount--
 
 	// Update extent in B-Tree
-	if err := allocator.btree.Insert(extent.ExtentID, *extent, readerAdapter.readFn, writerAdapter.writeFn, allocator.allocateNode); err != nil {
+	if err := allocator.btree.Insert(extent.ExtentID, *extent, readerAdapter.fetchNodeFn, writerAdapter.writeNodeFn, allocator.allocateNodeID); err != nil {
 		return common.InvalidPageID, fmt.Errorf("failed to update extent: %w", err)
 	}
 
@@ -131,7 +134,6 @@ func (allocator *BTreeExtentAllocator) AllocatePage(reader NodeReader, writer No
 	pageID := extent.StartPage + common.PageID(bitIndex)
 
 	return pageID, nil
-
 }
 
 // FreePage frees a page in an extent.
@@ -139,7 +141,6 @@ func (bta *BTreeExtentAllocator) FreePage(
 	pageID common.PageID,
 	reader NodeReader,
 	writer NodeWriter,
-	idAllocator NodeIDAllocator,
 ) error {
 	bta.mu.Lock()
 	defer bta.mu.Unlock()
@@ -157,7 +158,7 @@ func (bta *BTreeExtentAllocator) FreePage(
 	writerAdapter := bta.makeWriterAdapter(writer)
 
 	// Find extent in B-Tree
-	extent, err := bta.btree.Search(extentID, readerAdapter.readFn)
+	extent, err := bta.btree.Search(extentID, readerAdapter.fetchNodeFn)
 	if err != nil {
 		return fmt.Errorf("extent %d not found: %w", extentID, err)
 	}
@@ -178,7 +179,7 @@ func (bta *BTreeExtentAllocator) FreePage(
 	extent.FreeCount++
 
 	// Update extent in B-Tree
-	if err := bta.btree.Insert(extent.ExtentID, *extent, readerAdapter.readFn, writerAdapter.writeFn, idAllocator); err != nil {
+	if err := bta.btree.Insert(extent.ExtentID, *extent, readerAdapter.fetchNodeFn, writerAdapter.writeNodeFn, bta.allocateNodeID); err != nil {
 		return fmt.Errorf("failed to update extent: %w", err)
 	}
 
@@ -203,7 +204,7 @@ func (bta *BTreeExtentAllocator) IsAllocated(
 	// Create reader adapter
 	readerAdapter := bta.makeReaderAdapter(reader)
 
-	extent, err := bta.btree.Search(extentID, readerAdapter.readFn)
+	extent, err := bta.btree.Search(extentID, readerAdapter.fetchNodeFn)
 	if err != nil {
 		return false
 	}
@@ -274,19 +275,31 @@ func (bta *BTreeExtentAllocator) Reset() {
 	bta.btree.SetRootNodeID(1)
 }
 
+// allocateNodeID allocates a new TreeNodeID.
+// Internal method for B-Tree node management.
+func (allocator *BTreeExtentAllocator) allocateNodeID() (TreeNodeID, error) {
+	nodeID := allocator.nextNodeID
+	allocator.nextNodeID++
+	return nodeID, nil
+}
+
 // allocateNewExtent creates a new extent and allocates its first page.
-func (allocator *BTreeExtentAllocator) allocateNewExtent(reader *nodeReaderAdapter, writer *nodeWriterAdapter, idAllocator NodeIDAllocator) (common.PageID, error) {
-	extentId := allocator.nextExtentID
-	startPage := FirstExtentStartPage + common.PageID((extentId-FirstExtentID)*PagesPerExtent)
+func (allocator *BTreeExtentAllocator) allocateNewExtent(
+	readerAdapter *nodeReaderAdapter,
+	writerAdapter *nodeWriterAdapter,
+) (common.PageID, error) {
+	extentID := allocator.nextExtentID
+	startPage := FirstExtentStartPage + common.PageID((extentID-FirstExtentID)*PagesPerExtent)
 
 	extent := ExtentInfo{
-		ExtentID:  extentId,
+		ExtentID:  extentID,
 		StartPage: startPage,
-		Bitmap:    0x0000000000000001, // First page allocated,
+		Bitmap:    0x0000000000000001, // First page allocated
 		FreeCount: PagesPerExtent - 1,
 	}
 
-	if err := allocator.btree.Insert(extentId, extent, reader.readFn, writer.writeFn, idAllocator); err != nil {
+	// Insert extent into B-Tree using wrapped adapters
+	if err := allocator.btree.Insert(extentID, extent, readerAdapter.fetchNodeFn, writerAdapter.writeNodeFn, allocator.allocateNodeID); err != nil {
 		return common.InvalidPageID, fmt.Errorf("failed to insert new extent: %w", err)
 	}
 
@@ -294,14 +307,15 @@ func (allocator *BTreeExtentAllocator) allocateNewExtent(reader *nodeReaderAdapt
 	return startPage, nil
 }
 
-// fetchNode reads a B-Tree node from disk (NodeReader callback).
+// fetchNode reads a B-Tree node, using cache when available.
+// Internal method - returns *BTreeNode for convenience.
 func (allocator *BTreeExtentAllocator) fetchNode(nodeID TreeNodeID, reader NodeReader) (*BTreeNode, error) {
-	// check for cache
+	// Check cache first
 	if node, exists := allocator.nodeCache[nodeID]; exists {
 		return node, nil
 	}
 
-	// Read Node data
+	// Not in cache - read from storage using callback
 	data, err := reader(nodeID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read node %d: %w", nodeID, err)
@@ -313,48 +327,40 @@ func (allocator *BTreeExtentAllocator) fetchNode(nodeID TreeNodeID, reader NodeR
 		return nil, fmt.Errorf("failed to deserialize node %d: %w", nodeID, err)
 	}
 
-	// cache node
+	// Cache it
 	allocator.nodeCache[nodeID] = node
 	return node, nil
 }
 
-// writeNode writes a B-Tree node to disk (NodeWriter callback).
+// writeNode writes a B-Tree node, updating the cache.
+// Internal method - accepts *BTreeNode.
 func (allocator *BTreeExtentAllocator) writeNode(node *BTreeNode, writer NodeWriter) error {
-	// Serialize node
+	// Serialize
 	data := node.Serialize()
 
+	// Write to storage using callback
+	if err := writer(node.GetNodeID(), data); err != nil {
+		return err
+	}
+
+	// Update cache
 	allocator.nodeCache[node.GetNodeID()] = node
-	return writer(node.GetNodeID(), data)
+	return nil
 }
 
-// allocateNode allocates a new TreeNodeID (NodeAllocator callback).
-func (allocator *BTreeExtentAllocator) allocateNode() (TreeNodeID, error) {
-	nodeId := allocator.nextNodeID
-	allocator.nextNodeID++
-	return nodeId, nil
-}
-
-// makeReaderAdapter creates a reader adapter.
+// makeReaderAdapter creates a reader adapter that handles caching.
 func (allocator *BTreeExtentAllocator) makeReaderAdapter(reader NodeReader) *nodeReaderAdapter {
 	return &nodeReaderAdapter{
-		readFn: func(nodeID TreeNodeID) ([]byte, error) {
-			node, err := allocator.fetchNode(nodeID, reader)
-			if err != nil {
-				return nil, err
-			}
-			return node.Serialize(), nil
+		fetchNodeFn: func(nodeID TreeNodeID) (*BTreeNode, error) {
+			return allocator.fetchNode(nodeID, reader)
 		},
 	}
 }
 
-// makeWriterAdapter creates a writer adapter.
+// makeWriterAdapter creates a writer adapter that handles caching.
 func (allocator *BTreeExtentAllocator) makeWriterAdapter(writer NodeWriter) *nodeWriterAdapter {
 	return &nodeWriterAdapter{
-		writeFn: func(nodeID TreeNodeID, data []byte) error {
-			node := &BTreeNode{}
-			if err := node.Deserialize(data); err != nil {
-				return err
-			}
+		writeNodeFn: func(node *BTreeNode) error {
 			return allocator.writeNode(node, writer)
 		},
 	}

@@ -311,7 +311,7 @@ func TestWriteMultiplePages(t *testing.T) {
 	require.NoError(t, err)
 
 	// Write 10 pages
-	numPages := 10
+	numPages := 1000
 	pages := make(map[common.PageID][]byte)
 
 	for i := 0; i < numPages; i++ {

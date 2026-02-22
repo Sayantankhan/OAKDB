@@ -43,7 +43,7 @@ test-verbose:
 # Run benchmarks
 bench:
 	@echo "⚡ Running benchmarks..."
-	$(GO) test -bench=. -benchmem ./benchmarks/...
+	$(GO) test -bench=. -benchmem -benchtime=10000x ./...
 
 # Generate coverage report
 coverage:

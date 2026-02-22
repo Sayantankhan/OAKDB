@@ -3,10 +3,10 @@ package btree
 import (
 	"fmt"
 	"oakdb/pkg/common"
-	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,50 +16,44 @@ import (
 // Mock File-Based Storage for Testing
 //==============================================================================
 
-// mockFileBasedTestStorageNode provides file-based storage for B-Tree nodes (for testing).
-// This simulates real file I/O without depending on the actual file management layer.
+// mockFileBasedTestStorageNode provides in-memory storage for B-Tree nodes (for testing).
+// This simulates file I/O but keeps everything in memory for fast tests.
 type mockFileBasedTestStorageNode struct {
-	file *os.File
+	data map[TreeNodeID][]byte
 	mu   sync.RWMutex
 }
 
-// newMockFileBasedTestStorageNode creates a new file-based test storage.
+// newMockFileBasedTestStorageNode creates a new in-memory test storage.
 func newMockFileBasedTestStorageNode(filePath string) (*mockFileBasedTestStorageNode, error) {
-	file, err := os.OpenFile(filePath, os.O_RDWR|os.O_CREATE, 0644)
-	if err != nil {
-		return nil, err
-	}
-
+	// Ignore filePath - we're using pure in-memory storage
 	return &mockFileBasedTestStorageNode{
-		file: file,
+		data: make(map[TreeNodeID][]byte),
 	}, nil
 }
 
-// close closes the storage file.
+// close is a no-op for in-memory storage.
 func (m *mockFileBasedTestStorageNode) close() error {
-	return m.file.Close()
+	return nil
 }
 
-// reader implements NodeReader - reads bytes from file at offset.
+// reader implements NodeReader - reads bytes from memory.
 func (m *mockFileBasedTestStorageNode) reader(nodeID TreeNodeID) ([]byte, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	offset := int64(nodeID-1) * NodeSize
-	data := make([]byte, NodeSize)
-
-	n, err := m.file.ReadAt(data, offset)
-	if err != nil && err.Error() != "EOF" {
-		return nil, fmt.Errorf("failed to read node %d: %w", nodeID, err)
-	}
-	if n != NodeSize && n != 0 {
-		return nil, fmt.Errorf("incomplete read for node %d: read %d bytes", nodeID, n)
+	data, exists := m.data[nodeID]
+	if !exists {
+		// Return empty node data if not exists
+		return make([]byte, NodeSize), nil
 	}
 
-	return data, nil
+	// Return a copy to avoid race conditions
+	result := make([]byte, len(data))
+	copy(result, data)
+	return result, nil
 }
 
-// writer implements NodeWriter - writes bytes to file at offset.
+// writer implements NodeWriter - writes bytes to memory.
 func (m *mockFileBasedTestStorageNode) writer(nodeID TreeNodeID, data []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -68,14 +62,10 @@ func (m *mockFileBasedTestStorageNode) writer(nodeID TreeNodeID, data []byte) er
 		return fmt.Errorf("invalid data size: expected %d, got %d", NodeSize, len(data))
 	}
 
-	offset := int64(nodeID-1) * NodeSize
-	n, err := m.file.WriteAt(data, offset)
-	if err != nil {
-		return fmt.Errorf("failed to write node %d: %w", nodeID, err)
-	}
-	if n != NodeSize {
-		return fmt.Errorf("incomplete write for node %d: wrote %d bytes", nodeID, n)
-	}
+	// Store a copy to avoid race conditions
+	stored := make([]byte, len(data))
+	copy(stored, data)
+	m.data[nodeID] = stored
 
 	return nil
 }
@@ -113,7 +103,7 @@ func TestAllocateSinglePage(t *testing.T) {
 	allocator, _ := NewBTreeExtentAllocator()
 
 	// Allocate first page
-	pageID, err := allocator.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+	pageID, err := allocator.AllocatePage(storage.reader, storage.writer)
 	require.NoError(t, err)
 	assert.Equal(t, FirstExtentStartPage, pageID) // Should be 1024
 
@@ -137,7 +127,7 @@ func TestAllocateMultiplePages(t *testing.T) {
 
 	// Allocate 100 pages
 	for i := 0; i < numPages; i++ {
-		pageID, err := allocator.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+		pageID, err := allocator.AllocatePage(storage.reader, storage.writer)
 		require.NoError(t, err)
 		assert.GreaterOrEqual(t, pageID, FirstExtentStartPage)
 
@@ -170,13 +160,13 @@ func TestAllocateFullExtent(t *testing.T) {
 
 	// Allocate 64 pages (full extent)
 	for i := 0; i < PagesPerExtent; i++ {
-		pageID, err := allocator.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+		pageID, err := allocator.AllocatePage(storage.reader, storage.writer)
 		require.NoError(t, err)
 		assert.True(t, allocator.IsAllocated(pageID, storage.reader))
 	}
 
 	// Next allocation should create a new extent
-	pageID, err := allocator.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+	pageID, err := allocator.AllocatePage(storage.reader, storage.writer)
 	require.NoError(t, err)
 	assert.Equal(t, FirstExtentStartPage+PagesPerExtent, pageID) // Should be 1088
 }
@@ -196,7 +186,7 @@ func TestAllocateMultipleExtents(t *testing.T) {
 	numPages := 3*PagesPerExtent + 10 // 192 + 10 = 202 pages
 
 	for i := 0; i < numPages; i++ {
-		pageID, err := allocator.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+		pageID, err := allocator.AllocatePage(storage.reader, storage.writer)
 		require.NoError(t, err)
 		assert.True(t, allocator.IsAllocated(pageID, storage.reader))
 	}
@@ -221,12 +211,12 @@ func TestFreePage(t *testing.T) {
 	allocator, _ := NewBTreeExtentAllocator()
 
 	// Allocate a page
-	pageID, err := allocator.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+	pageID, err := allocator.AllocatePage(storage.reader, storage.writer)
 	require.NoError(t, err)
 	assert.True(t, allocator.IsAllocated(pageID, storage.reader))
 
 	// Free the page
-	err = allocator.FreePage(pageID, storage.reader, storage.writer, storage.idAllocator)
+	err = allocator.FreePage(pageID, storage.reader, storage.writer)
 	require.NoError(t, err)
 	assert.False(t, allocator.IsAllocated(pageID, storage.reader))
 }
@@ -243,21 +233,21 @@ func TestFreeAndReallocate(t *testing.T) {
 	allocator, _ := NewBTreeExtentAllocator()
 
 	// Allocate pages
-	page1, err := allocator.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+	page1, err := allocator.AllocatePage(storage.reader, storage.writer)
 	require.NoError(t, err)
 
-	page2, err := allocator.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+	page2, err := allocator.AllocatePage(storage.reader, storage.writer)
 	require.NoError(t, err)
 
-	page3, err := allocator.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+	page3, err := allocator.AllocatePage(storage.reader, storage.writer)
 	require.NoError(t, err)
 
 	// Free middle page
-	err = allocator.FreePage(page2, storage.reader, storage.writer, storage.idAllocator)
+	err = allocator.FreePage(page2, storage.reader, storage.writer)
 	require.NoError(t, err)
 
 	// Allocate again - should reuse freed page
-	page4, err := allocator.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+	page4, err := allocator.AllocatePage(storage.reader, storage.writer)
 	require.NoError(t, err)
 	assert.Equal(t, page2, page4, "Should reuse freed page")
 
@@ -279,11 +269,11 @@ func TestFreeInvalidPage(t *testing.T) {
 	allocator, _ := NewBTreeExtentAllocator()
 
 	// Try to free page below extent range
-	err = allocator.FreePage(common.PageID(100), storage.reader, storage.writer, storage.idAllocator)
+	err = allocator.FreePage(common.PageID(100), storage.reader, storage.writer)
 	assert.Error(t, err)
 
 	// Try to free unallocated page
-	err = allocator.FreePage(FirstExtentStartPage+10, storage.reader, storage.writer, storage.idAllocator)
+	err = allocator.FreePage(FirstExtentStartPage+10, storage.reader, storage.writer)
 	assert.Error(t, err)
 }
 
@@ -299,14 +289,14 @@ func TestFreePageTwice(t *testing.T) {
 	allocator, _ := NewBTreeExtentAllocator()
 
 	// Allocate and free
-	pageID, err := allocator.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+	pageID, err := allocator.AllocatePage(storage.reader, storage.writer)
 	require.NoError(t, err)
 
-	err = allocator.FreePage(pageID, storage.reader, storage.writer, storage.idAllocator)
+	err = allocator.FreePage(pageID, storage.reader, storage.writer)
 	require.NoError(t, err)
 
 	// Try to free again - should error
-	err = allocator.FreePage(pageID, storage.reader, storage.writer, storage.idAllocator)
+	err = allocator.FreePage(pageID, storage.reader, storage.writer)
 	assert.Error(t, err)
 	assert.Equal(t, common.ErrAllocatorPageAlreadyFree, err)
 }
@@ -330,12 +320,12 @@ func TestIsAllocated(t *testing.T) {
 	assert.False(t, allocator.IsAllocated(FirstExtentStartPage, storage.reader))
 
 	// Allocate page
-	pageID, err := allocator.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+	pageID, err := allocator.AllocatePage(storage.reader, storage.writer)
 	require.NoError(t, err)
 	assert.True(t, allocator.IsAllocated(pageID, storage.reader))
 
 	// Free page
-	err = allocator.FreePage(pageID, storage.reader, storage.writer, storage.idAllocator)
+	err = allocator.FreePage(pageID, storage.reader, storage.writer)
 	require.NoError(t, err)
 	assert.False(t, allocator.IsAllocated(pageID, storage.reader))
 
@@ -358,13 +348,13 @@ func TestGetNumPages(t *testing.T) {
 	assert.Equal(t, uint32(0), allocator.GetNumPages())
 
 	// Allocate one page - creates first extent
-	_, err = allocator.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+	_, err = allocator.AllocatePage(storage.reader, storage.writer)
 	require.NoError(t, err)
 	assert.Equal(t, uint32(PagesPerExtent), allocator.GetNumPages())
 
 	// Allocate 64 more pages - creates second extent
 	for i := 0; i < PagesPerExtent; i++ {
-		_, err := allocator.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+		_, err := allocator.AllocatePage(storage.reader, storage.writer)
 		require.NoError(t, err)
 	}
 	assert.Equal(t, uint32(2*PagesPerExtent), allocator.GetNumPages())
@@ -383,7 +373,7 @@ func TestReset(t *testing.T) {
 
 	// Allocate some pages
 	for i := 0; i < 10; i++ {
-		_, err := allocator.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+		_, err := allocator.AllocatePage(storage.reader, storage.writer)
 		require.NoError(t, err)
 	}
 
@@ -395,7 +385,7 @@ func TestReset(t *testing.T) {
 	assert.Equal(t, TreeNodeID(2), allocator.nextNodeID)
 
 	// Should be able to allocate again
-	pageID, err := allocator.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+	pageID, err := allocator.AllocatePage(storage.reader, storage.writer)
 	require.NoError(t, err)
 	assert.Equal(t, FirstExtentStartPage, pageID)
 }
@@ -418,7 +408,7 @@ func TestOpenBTreeExtentAllocator(t *testing.T) {
 
 	var allocatedPages []common.PageID
 	for i := 0; i < 100; i++ {
-		pageID, err := allocator1.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+		pageID, err := allocator1.AllocatePage(storage.reader, storage.writer)
 		require.NoError(t, err)
 		allocatedPages = append(allocatedPages, pageID)
 	}
@@ -435,7 +425,7 @@ func TestOpenBTreeExtentAllocator(t *testing.T) {
 	}
 
 	// Allocate a new page - should continue from where we left off
-	newPageID, err := allocator2.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+	newPageID, err := allocator2.AllocatePage(storage.reader, storage.writer)
 	require.NoError(t, err)
 	assert.NotContains(t, allocatedPages, newPageID, "New page should be different")
 }
@@ -459,13 +449,17 @@ func BenchmarkBTreeExtentAllocator(b *testing.B) {
 		allocator, _ := NewBTreeExtentAllocator()
 
 		b.ResetTimer()
+		start := time.Now()
 		for i := 0; i < b.N; i++ {
-			_, err := allocator.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+			_, err := allocator.AllocatePage(storage.reader, storage.writer)
 			if err != nil {
 				b.Fatal(err)
 			}
 		}
+		elapsed := time.Since(start)
 		b.StopTimer()
+		b.Logf("Total time: %v, Per op: %v", elapsed, elapsed/time.Duration(b.N))
+		b.Logf("Cache size: %d nodes", len(allocator.nodeCache))
 	})
 
 	b.Run("FreePage", func(b *testing.B) {
@@ -480,7 +474,7 @@ func BenchmarkBTreeExtentAllocator(b *testing.B) {
 		// Pre-allocate pages
 		pages := make([]common.PageID, b.N)
 		for i := 0; i < b.N; i++ {
-			pages[i], err = allocator.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+			pages[i], err = allocator.AllocatePage(storage.reader, storage.writer)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -488,7 +482,7 @@ func BenchmarkBTreeExtentAllocator(b *testing.B) {
 
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			err := allocator.FreePage(pages[i], storage.reader, storage.writer, storage.idAllocator)
+			err := allocator.FreePage(pages[i], storage.reader, storage.writer)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -506,7 +500,7 @@ func BenchmarkBTreeExtentAllocator(b *testing.B) {
 		allocator, _ := NewBTreeExtentAllocator()
 
 		// Allocate a page
-		pageID, err := allocator.AllocatePage(storage.reader, storage.writer, storage.idAllocator)
+		pageID, err := allocator.AllocatePage(storage.reader, storage.writer)
 		if err != nil {
 			b.Fatal(err)
 		}

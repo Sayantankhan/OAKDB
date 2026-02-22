@@ -5,7 +5,6 @@ import (
 	"oakdb/internal/config"
 	"oakdb/pkg/common"
 	"oakdb/pkg/disk/allocator"
-	"oakdb/pkg/disk/allocator/bitmap"
 	"oakdb/pkg/page"
 	"os"
 	"path/filepath"
@@ -34,6 +33,11 @@ func NewDiskManager() *DiskManager {
 		allocators: make(map[common.FileID]allocator.PageAllocator),
 		isOpen:     false,
 	}
+}
+
+func (dm *DiskManager) getAllocatorFilePath(fileID common.FileID) string {
+	fileName := fmt.Sprintf("%d.alloc", fileID)
+	return filepath.Join(dm.dataDir, fileName)
 }
 
 // Create initializes a new database in the specified directory.
@@ -77,8 +81,17 @@ func (dm *DiskManager) Close() error {
 		return nil
 	}
 
-	// close all open files
+	// Close all allocators first
 	var lastErr error
+	for fileID, alloc := range dm.allocators {
+		if hybridAlloc, ok := alloc.(*allocator.HybridPageAllocator); ok {
+			if err := hybridAlloc.Close(); err != nil {
+				lastErr = common.ErrDiskCloseFailed.WithError(err).WithContext("file_id", fileID)
+			}
+		}
+	}
+
+	// close all open files
 	for fileId, file := range dm.files {
 		if err := file.Close(); err != nil {
 			lastErr = common.ErrDiskCloseFailed.WithError(err).WithContext("file_id", fileId)
@@ -120,7 +133,13 @@ func (dm *DiskManager) CreateFile(fileId common.FileID) error {
 	dm.files[fileId] = file
 
 	// Create allocator for this file
-	dm.allocators[fileId] = bitmap.NewBitmapAllocator(0)
+	allocatorFilePath := dm.getAllocatorFilePath(fileId)
+	hybridAllocator, err := allocator.NewHybridPageAllocator(allocatorFilePath)
+	if err != nil {
+		file.Close()
+		return common.ErrDiskCreateFailed.WithError(err).WithContext("file_id", fileId)
+	}
+	dm.allocators[fileId] = hybridAllocator
 
 	return nil
 }
@@ -154,10 +173,13 @@ func (dm *DiskManager) OpenFile(fileId common.FileID) error {
 	// Store file handle
 	dm.files[fileId] = file
 
-	// Create allocator for this file
-	// TODO: Load allocator state from file header
-	dm.allocators[fileId] = bitmap.NewBitmapAllocator(0)
-
+	allocatorFilePath := dm.getAllocatorFilePath(fileId)
+	hybridAllocator, err := allocator.OpenHybridPageAllocator(allocatorFilePath)
+	if err != nil {
+		file.Close()
+		return common.ErrDiskOpenFailed.WithError(err).WithContext("file_id", fileId)
+	}
+	dm.allocators[fileId] = hybridAllocator
 	return nil
 }
 
@@ -178,10 +200,19 @@ func (dm *DiskManager) CloseFile(fileID common.FileID) error {
 	// TODO: Save allocator state to file header before closing
 
 	// Close file
+	// Close allocator (saves state automatically)
+	if alloc, exists := dm.allocators[fileID]; exists {
+		if hybridAlloc, ok := alloc.(*allocator.HybridPageAllocator); ok {
+			if err := hybridAlloc.Close(); err != nil {
+				return common.ErrDiskCloseFailed.WithError(err).WithContext("file_id", fileID)
+			}
+		}
+	}
+
+	// Close file
 	if err := file.Close(); err != nil {
 		return common.ErrDiskCloseFailed.WithError(err).WithContext("file_id", fileID)
 	}
-
 	// Remove from maps
 	delete(dm.files, fileID)
 	delete(dm.allocators, fileID)

@@ -1,12 +1,11 @@
 package btree
 
-import (
-	"fmt"
-)
+import "fmt"
 
 // Package btree provides a B-Tree implementation optimized for extent allocation.
 // This is a pure data structure - it does not handle I/O.
 // The caller (BTreeExtentAllocator) is responsible for reading/writing nodes.
+
 type BTree struct {
 	rootNodeID TreeNodeID
 	height     int
@@ -35,44 +34,20 @@ func (bt *BTree) GetHeight() int {
 	return bt.height
 }
 
-func readNode(nodeID TreeNodeID, reader NodeReader) (*BTreeNode, error) {
-	data, err := reader(nodeID)
-	if err != nil {
-		return nil, err
-	}
-
-	node := &BTreeNode{}
-	if err := node.Deserialize(data); err != nil {
-		return nil, fmt.Errorf("failed to deserialize node %d: %w", nodeID, err)
-	}
-
-	return node, nil
-}
-
-func writeNode(node *BTreeNode, writer NodeWriter) error {
-	data := node.Serialize()
-	return writer(node.GetNodeID(), data)
-}
-
 // Search finds an extent by its ID using iterative approach.
-func (bt *BTree) Search(extentID uint32, reader NodeReader) (*ExtentInfo, error) {
+func (bt *BTree) Search(extentID uint32, fetchNode func(TreeNodeID) (*BTreeNode, error)) (*ExtentInfo, error) {
 	if bt.rootNodeID == 0 {
 		return nil, fmt.Errorf("tree is empty")
 	}
 
 	currentNodeID := bt.rootNodeID
 	for {
-		node, err := readNode(currentNodeID, reader)
+		node, err := fetchNode(currentNodeID)
 		if err != nil {
 			return nil, err
 		}
 
 		index, found := node.Search(extentID)
-		if err != nil {
-			return nil, err
-		}
-
-		index, found = node.Search(extentID)
 
 		if node.isLeaf {
 			if found {
@@ -88,13 +63,19 @@ func (bt *BTree) Search(extentID uint32, reader NodeReader) (*ExtentInfo, error)
 }
 
 // Insert adds a new extent to the tree using iterative approach with explicit stack.
-func (bt *BTree) Insert(extentID uint32, extent ExtentInfo, reader NodeReader, writer NodeWriter, idAllocator NodeIDAllocator) error {
+func (bt *BTree) Insert(
+	extentID uint32,
+	extent ExtentInfo,
+	fetchNode func(TreeNodeID) (*BTreeNode, error),
+	writeNode func(*BTreeNode) error,
+	idAllocator NodeIDAllocator,
+) error {
 	if bt.rootNodeID == 0 {
 		return fmt.Errorf("tree not initialized")
 	}
 
 	// Check if root needs splitting
-	rootNode, err := readNode(bt.rootNodeID, reader)
+	rootNode, err := fetchNode(bt.rootNodeID)
 	if err != nil {
 		return err
 	}
@@ -122,13 +103,13 @@ func (bt *BTree) Insert(extentID uint32, extent ExtentInfo, reader NodeReader, w
 			return err
 		}
 
-		if err := writeNode(rootNode, writer); err != nil {
+		if err := writeNode(rootNode); err != nil {
 			return err
 		}
-		if err := writeNode(rightNode, writer); err != nil {
+		if err := writeNode(rightNode); err != nil {
 			return err
 		}
-		if err := writeNode(newRoot, writer); err != nil {
+		if err := writeNode(newRoot); err != nil {
 			return err
 		}
 
@@ -147,7 +128,7 @@ func (bt *BTree) Insert(extentID uint32, extent ExtentInfo, reader NodeReader, w
 
 	// Traverse down to leaf, tracking path
 	for {
-		node, err := readNode(currentNodeID, reader)
+		node, err := fetchNode(currentNodeID)
 		if err != nil {
 			return err
 		}
@@ -159,7 +140,7 @@ func (bt *BTree) Insert(extentID uint32, extent ExtentInfo, reader NodeReader, w
 			if err := node.InsertLeaf(extentID, extent); err != nil {
 				return err
 			}
-			return writeNode(node, writer)
+			return writeNode(node)
 		}
 
 		// Find child to descend into
@@ -167,7 +148,7 @@ func (bt *BTree) Insert(extentID uint32, extent ExtentInfo, reader NodeReader, w
 		childNodeID := node.GetChildAt(index)
 
 		// Check if child needs splitting
-		childNode, err := readNode(childNodeID, reader)
+		childNode, err := fetchNode(childNodeID)
 		if err != nil {
 			return err
 		}
@@ -186,13 +167,13 @@ func (bt *BTree) Insert(extentID uint32, extent ExtentInfo, reader NodeReader, w
 				return err
 			}
 
-			if err := writeNode(childNode, writer); err != nil {
+			if err := writeNode(childNode); err != nil {
 				return err
 			}
-			if err := writeNode(rightNode, writer); err != nil {
+			if err := writeNode(rightNode); err != nil {
 				return err
 			}
-			if err := writeNode(node, writer); err != nil {
+			if err := writeNode(node); err != nil {
 				return err
 			}
 
@@ -209,7 +190,11 @@ func (bt *BTree) Insert(extentID uint32, extent ExtentInfo, reader NodeReader, w
 }
 
 // Delete removes an extent from the tree using iterative approach.
-func (bt *BTree) Delete(extentID uint32, reader NodeReader, writer NodeWriter) error {
+func (bt *BTree) Delete(
+	extentID uint32,
+	fetchNode func(TreeNodeID) (*BTreeNode, error),
+	writeNode func(*BTreeNode) error,
+) error {
 	if bt.rootNodeID == 0 {
 		return fmt.Errorf("tree is empty")
 	}
@@ -218,7 +203,7 @@ func (bt *BTree) Delete(extentID uint32, reader NodeReader, writer NodeWriter) e
 
 	// Iterative traversal to find and delete
 	for {
-		node, err := readNode(currentNodeID, reader)
+		node, err := fetchNode(currentNodeID)
 		if err != nil {
 			return err
 		}
@@ -239,7 +224,7 @@ func (bt *BTree) Delete(extentID uint32, reader NodeReader, writer NodeWriter) e
 
 			node.numKeys--
 
-			return writeNode(node, writer)
+			return writeNode(node)
 		}
 
 		// Move to child
@@ -248,7 +233,7 @@ func (bt *BTree) Delete(extentID uint32, reader NodeReader, writer NodeWriter) e
 }
 
 // FindFirstFreeExtent finds the first extent with free pages using iterative approach.
-func (bt *BTree) FindFirstFreeExtent(reader NodeReader) (*ExtentInfo, error) {
+func (bt *BTree) FindFirstFreeExtent(fetchNode func(TreeNodeID) (*BTreeNode, error)) (*ExtentInfo, error) {
 	if bt.rootNodeID == 0 {
 		return nil, fmt.Errorf("tree is empty")
 	}
@@ -257,7 +242,7 @@ func (bt *BTree) FindFirstFreeExtent(reader NodeReader) (*ExtentInfo, error) {
 	currentNodeID := bt.rootNodeID
 
 	for {
-		node, err := readNode(currentNodeID, reader)
+		node, err := fetchNode(currentNodeID)
 		if err != nil {
 			return nil, err
 		}
@@ -266,7 +251,7 @@ func (bt *BTree) FindFirstFreeExtent(reader NodeReader) (*ExtentInfo, error) {
 			// Scan this leaf and linked leaves
 			leafNodeID := currentNodeID
 			for leafNodeID != 0 {
-				leafNode, err := readNode(leafNodeID, reader)
+				leafNode, err := fetchNode(leafNodeID)
 				if err != nil {
 					return nil, err
 				}
@@ -292,7 +277,7 @@ func (bt *BTree) FindFirstFreeExtent(reader NodeReader) (*ExtentInfo, error) {
 }
 
 // CalculateHeight calculates tree height by traversing to a leaf using iterative approach.
-func (bt *BTree) CalculateHeight(reader NodeReader) error {
+func (bt *BTree) CalculateHeight(fetchNode func(TreeNodeID) (*BTreeNode, error)) error {
 	if bt.rootNodeID == 0 {
 		bt.height = 0
 		return nil
@@ -302,7 +287,7 @@ func (bt *BTree) CalculateHeight(reader NodeReader) error {
 	height := 0
 
 	for {
-		node, err := readNode(currentNodeID, reader)
+		node, err := fetchNode(currentNodeID)
 		if err != nil {
 			return err
 		}
