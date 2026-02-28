@@ -9,31 +9,32 @@ import (
 )
 
 const (
-	// MagicNumber is a constant value used to identify valid meta pages.
-	MetaMagicNumber uint32 = 0x4F414B44 // "OAKD" in hex
+	// Magic number to identify OakDB files ("OAKD" in ASCII)
+	MetaMagicNumber = 0x4F414B44
 
-	// Meta Page version
+	// Meta page version
 	MetaPageVersion = 1
 
-	// Meta Page layout offset
-	MetaMagicOffset          = 0   // 4 bytes
-	MetaVersionOffset        = 4   // 4 bytes
-	MetaPageSizeOffset       = 8   // 4 bytes
-	MetaFileIDOffset         = 12  // 4 bytes
-	MetaNumPagesOffset       = 16  // 4 bytes
-	MetaNumAllocatedOffset   = 20  // 4 bytes
-	MetaCreatedAtOffset      = 24  // 8 bytes (Unix timestamp)
-	MetaModifiedAtOffset     = 32  // 8 bytes (Unix timestamp)
-	MetaChecksumOffset       = 40  // 4 bytes
-	MetaFlagsOffset          = 44  // 4 bytes
-	MetaReservedOffset       = 48  // Reserved for future use
-	MetaAllocatorStateOffset = 256 // Allocator-specific state starts here
+	// Meta page layout offsets
+	MetaMagicOffset          = 0   // 4 bytes - Magic number
+	MetaVersionOffset        = 4   // 4 bytes - Version
+	MetaPageSizeOffset       = 8   // 4 bytes - Page size
+	MetaFileIDOffset         = 12  // 4 bytes - File ID
+	MetaNumPagesOffset       = 16  // 4 bytes - Total pages
+	MetaNumAllocatedOffset   = 20  // 4 bytes - Allocated pages
+	MetaCreatedAtOffset      = 24  // 8 bytes - Created timestamp
+	MetaModifiedAtOffset     = 32  // 8 bytes - Modified timestamp
+	MetaChecksumOffset       = 40  // 4 bytes - Checksum
+	MetaFlagsOffset          = 44  // 4 bytes - Flags
+	MetaLSNOffset            = 48  // 8 bytes - LSN
+	MetaReservedOffset       = 56  // 200 bytes - Reserved
+	MetaAllocatorStateOffset = 256 // ~7KB - Allocator state
 
 	// Maximum size for allocator state (8192 - 256 = 7936 bytes)
 	MaxAllocatorStateSize = 8192 - MetaAllocatorStateOffset
 )
 
-// MetaPageFlags defines flags for meta page
+// MetaPageFlags defines flags for meta page.
 type MetaPageFlags uint32
 
 const (
@@ -45,155 +46,168 @@ const (
 	MetaFlagChecksummed MetaPageFlags = 1 << 4
 )
 
+// MetaPage represents the metadata page (page 0) of a database file.
 type MetaPage struct {
-	// header
+	// Header
 	magic    uint32
 	version  uint32
 	pageSize uint32
 	fileID   common.FileID
 
 	// Statistics
-	numPages     uint32 // Total number of pages
-	numAllocated uint32 // Number of allocated pages
+	numPages     uint32
+	numAllocated uint32
 
 	// Timestamps
-	createdAt  int64 // Unix timestamp
-	modifiedAt int64 // Unix timestamp
+	createdAt  int64
+	modifiedAt int64
 
 	// Integrity
-	checksum uint32        // Checksum of meta page
-	flags    MetaPageFlags // Meta page flags
+	checksum uint32
+	flags    common.PageFlags
+	lsn      common.LSN
 
 	// Allocator state (serialized)
-	allocatorState []byte // Allocator-specific state (up to ~7KB)
+	allocatorState []byte
 }
 
+// NewMetaPage creates a new meta page.
 func NewMetaPage(fileID common.FileID, pageSize uint32) *MetaPage {
 	now := time.Now().Unix()
+
 	return &MetaPage{
-		magic:    MetaMagicNumber,
-		version:  MetaPageVersion,
-		pageSize: pageSize,
-		fileID:   fileID,
-
-		numPages:     0,
-		numAllocated: 0,
-
-		createdAt:  now,
-		modifiedAt: now,
-
+		magic:          MetaMagicNumber,
+		version:        MetaPageVersion,
+		pageSize:       pageSize,
+		fileID:         fileID,
+		numPages:       0,
+		numAllocated:   0,
+		createdAt:      now,
+		modifiedAt:     now,
 		checksum:       0,
-		flags:          MetaFlagNone,
+		flags:          common.PageFlags(0),
+		lsn:            common.InvalidLSN,
 		allocatorState: nil,
 	}
 }
 
-// GetMagic returns the magic number.
-func (mp *MetaPage) GetMagic() uint32 {
-	return mp.magic
+// ========================================
+// Page Interface Implementation
+// ========================================
+
+// GetPageID returns the page ID (always 0 for meta page).
+func (mp *MetaPage) GetPageID() common.PageID {
+	return common.MetaPageID
 }
 
-// GetVersion returns the meta page version.
-func (mp *MetaPage) GetVersion() uint32 {
-	return mp.version
+// GetPageType returns the page type.
+func (mp *MetaPage) GetPageType() common.PageType {
+	return common.PageTypeMeta
 }
 
-// GetPageSize returns the page size.
-func (mp *MetaPage) GetPageSize() uint32 {
-	return mp.pageSize
+// GetLSN returns the LSN.
+func (mp *MetaPage) GetLSN() common.LSN {
+	return mp.lsn
 }
 
-// GetFileID returns the file ID.
-func (mp *MetaPage) GetFileID() common.FileID {
-	return mp.fileID
-}
-
-// GetNumPages returns the total number of pages.
-func (mp *MetaPage) GetNumPages() uint32 {
-	return mp.numPages
-}
-
-// SetNumPages sets the total number of pages.
-func (mp *MetaPage) SetNumPages(numPages uint32) {
-	mp.numPages = numPages
+// SetLSN sets the LSN.
+func (mp *MetaPage) SetLSN(lsn common.LSN) {
+	mp.lsn = lsn
 	mp.modifiedAt = time.Now().Unix()
 }
 
-// GetNumAllocated returns the number of allocated pages.
-func (mp *MetaPage) GetNumAllocated() uint32 {
-	return mp.numAllocated
+// IsDirty returns true if the page is dirty.
+func (mp *MetaPage) IsDirty() bool {
+	return mp.flags.HasFlag(common.PageFlagDirty)
 }
 
-// SetNumAllocated sets the number of allocated pages.
-func (mp *MetaPage) SetNumAllocated(numAllocated uint32) {
-	mp.numAllocated = numAllocated
-	mp.modifiedAt = time.Now().Unix()
+// SetDirty marks the page as dirty or clean.
+func (mp *MetaPage) SetDirty(dirty bool) {
+	if dirty {
+		mp.flags.SetFlag(common.PageFlagDirty)
+	} else {
+		mp.flags.ClearFlag(common.PageFlagDirty)
+	}
 }
 
-// GetCreatedAt returns the creation timestamp.
-func (mp *MetaPage) GetCreatedAt() int64 {
-	return mp.createdAt
-}
-
-// GetModifiedAt returns the last modification timestamp.
-func (mp *MetaPage) GetModifiedAt() int64 {
-	return mp.modifiedAt
-}
-
-// GetFlags returns the meta page flags.
-func (mp *MetaPage) GetFlags() MetaPageFlags {
+// GetFlags returns the page flags.
+func (mp *MetaPage) GetFlags() common.PageFlags {
 	return mp.flags
 }
 
-// SetFlags sets the meta page flags.
-func (mp *MetaPage) SetFlags(flags MetaPageFlags) {
+// SetFlags updates the page flags.
+func (mp *MetaPage) SetFlags(flags common.PageFlags) {
 	mp.flags = flags
 	mp.modifiedAt = time.Now().Unix()
 }
 
-// HasFlag checks if a specific flag is set.
-func (mp *MetaPage) HasFlag(flag MetaPageFlags) bool {
-	return (mp.flags & flag) != 0
+// ComputeChecksum calculates the CRC32 checksum of the page.
+func (mp *MetaPage) ComputeChecksum() uint32 {
+	data, _ := mp.Marshal()
+	// Zero out checksum field before computing
+	binary.LittleEndian.PutUint32(data[MetaChecksumOffset:], 0)
+	return crc32.ChecksumIEEE(data)
 }
 
-// SetFlag sets a specific flag.
-func (mp *MetaPage) SetFlag(flag MetaPageFlags) {
-	mp.flags |= flag
-	mp.modifiedAt = time.Now().Unix()
+// VerifyChecksum checks if the page's stored checksum matches the computed checksum.
+func (mp *MetaPage) VerifyChecksum() error {
+	computed := mp.ComputeChecksum()
+	if mp.checksum != computed {
+		return common.ErrDiskChecksumMismatch.
+			WithContext("stored", mp.checksum).
+			WithContext("computed", computed)
+	}
+	return nil
 }
 
-// ClearFlag clears a specific flag.
-func (mp *MetaPage) ClearFlag(flag MetaPageFlags) {
-	mp.flags &^= flag
-	mp.modifiedAt = time.Now().Unix()
-}
-
-// GetAllocatorState returns the allocator state.
-func (mp *MetaPage) GetAllocatorState() []byte {
+// GetData returns the allocator state data.
+func (mp *MetaPage) GetData() []byte {
 	if mp.allocatorState == nil {
 		return nil
 	}
-	// Return a copy to prevent external modification
 	result := make([]byte, len(mp.allocatorState))
 	copy(result, mp.allocatorState)
 	return result
 }
 
-// SetAllocatorState sets the allocator state.
-func (mp *MetaPage) SetAllocatorState(state []byte) error {
-	if len(state) > MaxAllocatorStateSize {
-		return fmt.Errorf("allocator state too large: %d bytes (max %d)",
-			len(state), MaxAllocatorStateSize)
-	}
+// GetHeader returns the raw header bytes (0-256).
+func (mp *MetaPage) GetHeader() []byte {
+	data := make([]byte, MetaAllocatorStateOffset)
 
-	mp.allocatorState = make([]byte, len(state))
-	copy(mp.allocatorState, state)
-	mp.modifiedAt = time.Now().Unix()
-	return nil
+	binary.LittleEndian.PutUint32(data[MetaMagicOffset:], mp.magic)
+	binary.LittleEndian.PutUint32(data[MetaVersionOffset:], mp.version)
+	binary.LittleEndian.PutUint32(data[MetaPageSizeOffset:], mp.pageSize)
+	binary.LittleEndian.PutUint32(data[MetaFileIDOffset:], uint32(mp.fileID))
+	binary.LittleEndian.PutUint32(data[MetaNumPagesOffset:], mp.numPages)
+	binary.LittleEndian.PutUint32(data[MetaNumAllocatedOffset:], mp.numAllocated)
+	binary.LittleEndian.PutUint64(data[MetaCreatedAtOffset:], uint64(mp.createdAt))
+	binary.LittleEndian.PutUint64(data[MetaModifiedAtOffset:], uint64(mp.modifiedAt))
+	binary.LittleEndian.PutUint32(data[MetaChecksumOffset:], mp.checksum)
+	binary.LittleEndian.PutUint32(data[MetaFlagsOffset:], uint32(mp.flags))
+	binary.LittleEndian.PutUint64(data[MetaLSNOffset:], uint64(mp.lsn))
+
+	return data
 }
 
+// GetSpecial returns empty for meta page (no special space).
+func (mp *MetaPage) GetSpecial() []byte {
+	return []byte{}
+}
+
+// Reset clears the page to an empty state.
+func (mp *MetaPage) Reset() {
+	now := time.Now().Unix()
+	mp.numPages = 0
+	mp.numAllocated = 0
+	mp.modifiedAt = now
+	mp.allocatorState = nil
+	mp.flags = common.PageFlags(0)
+	mp.lsn = common.InvalidLSN
+	mp.checksum = 0
+}
+
+// Marshal serializes the meta page to bytes.
 func (mp *MetaPage) Marshal() ([]byte, error) {
-	// Create byte array on demand
 	data := make([]byte, mp.pageSize)
 
 	// Write header
@@ -201,17 +215,12 @@ func (mp *MetaPage) Marshal() ([]byte, error) {
 	binary.LittleEndian.PutUint32(data[MetaVersionOffset:], mp.version)
 	binary.LittleEndian.PutUint32(data[MetaPageSizeOffset:], mp.pageSize)
 	binary.LittleEndian.PutUint32(data[MetaFileIDOffset:], uint32(mp.fileID))
-
-	// Write statistics
 	binary.LittleEndian.PutUint32(data[MetaNumPagesOffset:], mp.numPages)
 	binary.LittleEndian.PutUint32(data[MetaNumAllocatedOffset:], mp.numAllocated)
-
-	// Write timestamps
 	binary.LittleEndian.PutUint64(data[MetaCreatedAtOffset:], uint64(mp.createdAt))
 	binary.LittleEndian.PutUint64(data[MetaModifiedAtOffset:], uint64(mp.modifiedAt))
-
-	// Write flags
 	binary.LittleEndian.PutUint32(data[MetaFlagsOffset:], uint32(mp.flags))
+	binary.LittleEndian.PutUint64(data[MetaLSNOffset:], uint64(mp.lsn))
 
 	// Write allocator state
 	if mp.allocatorState != nil {
@@ -220,12 +229,13 @@ func (mp *MetaPage) Marshal() ([]byte, error) {
 
 	// Calculate and write checksum
 	binary.LittleEndian.PutUint32(data[MetaChecksumOffset:], 0)
-	checksum := calculateChecksum(data)
-	binary.LittleEndian.PutUint32(data[MetaChecksumOffset:], checksum)
+	mp.checksum = crc32.ChecksumIEEE(data)
+	binary.LittleEndian.PutUint32(data[MetaChecksumOffset:], mp.checksum)
 
 	return data, nil
 }
 
+// Unmarshal deserializes the meta page from bytes.
 func (mp *MetaPage) Unmarshal(data []byte) error {
 	if len(data) < 8192 {
 		return fmt.Errorf("invalid meta page size: %d bytes", len(data))
@@ -260,8 +270,9 @@ func (mp *MetaPage) Unmarshal(data []byte) error {
 	// Read checksum
 	storedChecksum := binary.LittleEndian.Uint32(data[MetaChecksumOffset:])
 
-	// Read flags
-	mp.flags = MetaPageFlags(binary.LittleEndian.Uint32(data[MetaFlagsOffset:]))
+	// Read flags and LSN
+	mp.flags = common.PageFlags(binary.LittleEndian.Uint32(data[MetaFlagsOffset:]))
+	mp.lsn = common.LSN(binary.LittleEndian.Uint64(data[MetaLSNOffset:]))
 
 	// Read allocator state
 	allocatorStateEnd := MetaAllocatorStateOffset + MaxAllocatorStateSize
@@ -269,7 +280,6 @@ func (mp *MetaPage) Unmarshal(data []byte) error {
 		allocatorStateEnd = len(data)
 	}
 
-	// Find actual allocator state size (trim trailing zeros)
 	allocatorData := data[MetaAllocatorStateOffset:allocatorStateEnd]
 	actualSize := len(allocatorData)
 	for actualSize > 0 && allocatorData[actualSize-1] == 0 {
@@ -285,11 +295,12 @@ func (mp *MetaPage) Unmarshal(data []byte) error {
 	dataCopy := make([]byte, len(data))
 	copy(dataCopy, data)
 	binary.LittleEndian.PutUint32(dataCopy[MetaChecksumOffset:], 0)
-	calculatedChecksum := calculateChecksum(dataCopy)
+	calculatedChecksum := crc32.ChecksumIEEE(dataCopy)
 
 	if storedChecksum != calculatedChecksum {
-		return fmt.Errorf("checksum mismatch: stored=0x%X, calculated=0x%X",
-			storedChecksum, calculatedChecksum)
+		return common.ErrDiskChecksumMismatch.
+			WithContext("stored", storedChecksum).
+			WithContext("computed", calculatedChecksum)
 	}
 
 	mp.checksum = storedChecksum
@@ -297,22 +308,84 @@ func (mp *MetaPage) Unmarshal(data []byte) error {
 	return nil
 }
 
-// GetPageID returns the page ID (always 0 for meta page).
-func (mp *MetaPage) GetPageID() common.PageID {
-	return common.MetaPageID
+// ========================================
+// Meta Page Specific Methods
+// ========================================
+
+// GetMagic returns the magic number.
+func (mp *MetaPage) GetMagic() uint32 {
+	return mp.magic
 }
 
-// SetPageID is a no-op for meta page (always page 0).
-func (mp *MetaPage) SetPageID(pageID common.PageID) {
-	// Meta page is always page 0, ignore
+// GetVersion returns the meta page version.
+func (mp *MetaPage) GetVersion() uint32 {
+	return mp.version
 }
 
-// GetPageType returns the page type.
-func (mp *MetaPage) GetPageType() common.PageType {
-	return common.PageTypeMeta
+// GetPageSize returns the page size.
+func (mp *MetaPage) GetPageSize() uint32 {
+	return mp.pageSize
 }
 
-// calculateChecksum calculates a simple checksum for the meta page - CRC32.
-func calculateChecksum(data []byte) uint32 {
-	return crc32.ChecksumIEEE(data)
+// GetFileID returns the file ID.
+func (mp *MetaPage) GetFileID() common.FileID {
+	return mp.fileID
+}
+
+// GetNumPages returns the total number of pages.
+func (mp *MetaPage) GetNumPages() uint32 {
+	return mp.numPages
+}
+
+// SetNumPages sets the total number of pages.
+func (mp *MetaPage) SetNumPages(numPages uint32) {
+	mp.numPages = numPages
+	mp.modifiedAt = time.Now().Unix()
+	mp.SetDirty(true)
+}
+
+// GetNumAllocated returns the number of allocated pages.
+func (mp *MetaPage) GetNumAllocated() uint32 {
+	return mp.numAllocated
+}
+
+// SetNumAllocated sets the number of allocated pages.
+func (mp *MetaPage) SetNumAllocated(numAllocated uint32) {
+	mp.numAllocated = numAllocated
+	mp.modifiedAt = time.Now().Unix()
+	mp.SetDirty(true)
+}
+
+// GetCreatedAt returns the creation timestamp.
+func (mp *MetaPage) GetCreatedAt() int64 {
+	return mp.createdAt
+}
+
+// GetModifiedAt returns the last modification timestamp.
+func (mp *MetaPage) GetModifiedAt() int64 {
+	return mp.modifiedAt
+}
+
+// GetAllocatorState returns the allocator state.
+func (mp *MetaPage) GetAllocatorState() []byte {
+	if mp.allocatorState == nil {
+		return nil
+	}
+	result := make([]byte, len(mp.allocatorState))
+	copy(result, mp.allocatorState)
+	return result
+}
+
+// SetAllocatorState sets the allocator state.
+func (mp *MetaPage) SetAllocatorState(state []byte) error {
+	if len(state) > MaxAllocatorStateSize {
+		return fmt.Errorf("allocator state too large: %d bytes (max %d)",
+			len(state), MaxAllocatorStateSize)
+	}
+
+	mp.allocatorState = make([]byte, len(state))
+	copy(mp.allocatorState, state)
+	mp.modifiedAt = time.Now().Unix()
+	mp.SetDirty(true)
+	return nil
 }
